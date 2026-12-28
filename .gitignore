@@ -1,0 +1,60 @@
+# Reference repository (never commit)
+aws-automation-base/
+
+# Local caches and Python AWS emulator virtual environment (kept on D:\)
+.venv/
+.cache/
+.localstack/
+
+# .NET build artifacts
+bin/
+obj/
+out/
+publish/
+TestResults/
+*.trx
+*.coverage
+*.coveragexml
+coverage*/
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+[Aa][Rr][Mm]/
+[Aa][Rr][Mm]64/
+bld/
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Ll]ogs/
+
+# Visual Studio / Rider / VS Code user files
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.DotSettings.user
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+*.tfvars
+!*.tfvars.example
+override.tf
+override.tf.json
+
+# Secrets & environment overrides
+.env
+.env.*
+!.env.example
+appsettings.Local.json
+secrets.json
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
