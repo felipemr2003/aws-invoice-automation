@@ -1,0 +1,13 @@
+project_name                  = "aws-invoice-automation"
+environment                   = "dev"
+aws_region                    = "us-east-1"
+api_lambda_package_path       = "../../publish/api-lambda.zip"
+worker_lambda_package_path    = "../../publish/worker-lambda.zip"
+api_lambda_memory_mb          = 512
+worker_lambda_memory_mb       = 512
+worker_lambda_timeout_seconds = 30
+log_retention_days            = 14
+
+# Supply real keys via TF_VAR_api_key / TF_VAR_admin_api_key or CI secret manager (never commit secrets)
+api_key       = "replace-via-tf-var"
+admin_api_key = "replace-via-tf-var"

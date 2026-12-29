@@ -48,8 +48,13 @@ public static class DependencyInjection
             {
                 BucketName = opts.RawInvoicesBucketName,
                 MaxBatchFileSizeBytes = opts.MaxBatchFileSizeBytes,
+                MaxWorkerBatchFileSizeBytes = opts.MaxWorkerBatchFileSizeBytes,
                 MaxBatchItems = opts.MaxBatchItems,
-                IdempotencyTtlHours = opts.IdempotencyTtlHours
+                MaxItemConcurrency = opts.MaxItemConcurrency,
+                IdempotencyTtlHours = opts.IdempotencyTtlHours,
+                BatchJobRetentionDays = opts.BatchJobRetentionDays,
+                PreSignedUrlExpirationMinutes = opts.PreSignedUrlExpirationMinutes,
+                UseS3EventNotifications = opts.UseS3EventNotifications
             };
         });
         services.AddApplicationServices();

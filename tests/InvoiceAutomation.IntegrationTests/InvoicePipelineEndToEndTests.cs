@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
@@ -15,17 +16,24 @@ public sealed class InvoicePipelineEndToEndTests(AwsEmulatorFixture emulator)
     : IClassFixture<AwsEmulatorFixture>, IDisposable
 {
     private readonly string _runSuffix = Guid.NewGuid().ToString("N")[..8];
-    private WebApplicationFactory<Program>? _factory;
+    private readonly List<WebApplicationFactory<Program>> _factories = [];
 
-    private WebApplicationFactory<Program> CreateFactory(long maxBatchBytes = 5 * 1024 * 1024)
+    private WebApplicationFactory<Program> CreateFactory(
+        long maxBatchBytes = 5 * 1024 * 1024,
+        bool enableApiSecurity = false,
+        string? operatorKey = null,
+        string? adminKey = null)
     {
-        _factory ??= new WebApplicationFactory<Program>()
+        WebApplicationFactory<Program> factory = new WebApplicationFactory<Program>()
             .WithWebHostBuilder(builder =>
             {
                 builder.ConfigureAppConfiguration((_, config) =>
                 {
                     config.AddInMemoryCollection(new Dictionary<string, string?>(StringComparer.Ordinal)
                     {
+                        ["ApiSecurity:Enabled"] = enableApiSecurity ? "true" : "false",
+                        ["ApiSecurity:ApiKey"] = operatorKey,
+                        ["ApiSecurity:AdminApiKey"] = adminKey,
                         ["AwsPipeline:ServiceUrl"] = emulator.ServiceUrl,
                         ["AwsPipeline:UseLocalEmulator"] = "true",
                         ["AwsPipeline:Region"] = "us-east-1",
@@ -35,12 +43,13 @@ public sealed class InvoicePipelineEndToEndTests(AwsEmulatorFixture emulator)
                         ["AwsPipeline:IdempotencyTableName"] = $"idempotency-{_runSuffix}",
                         ["AwsPipeline:IngestionQueueName"] = $"ingestion-{_runSuffix}",
                         ["AwsPipeline:DeadLetterQueueName"] = $"dlq-{_runSuffix}",
-                        ["AwsPipeline:MaxBatchFileSizeBytes"] = maxBatchBytes.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                        ["AwsPipeline:MaxBatchFileSizeBytes"] = maxBatchBytes.ToString(CultureInfo.InvariantCulture)
                     });
                 });
             });
 
-        return _factory;
+        _factories.Add(factory);
+        return factory;
     }
 
     [Fact]
@@ -112,10 +121,10 @@ public sealed class InvoicePipelineEndToEndTests(AwsEmulatorFixture emulator)
         Assert.NotNull(fetched);
         Assert.Equal(750.25m, fetched.Amount);
 
-        List<InvoiceDto>? byCustomerAndStatus = await client.GetFromJsonAsync<List<InvoiceDto>>("/api/v1/invoices?customerId=CUST-ALPHA&status=Processed");
+        PagedResult<InvoiceDto>? byCustomerAndStatus = await client.GetFromJsonAsync<PagedResult<InvoiceDto>>("/api/v1/invoices?customerId=CUST-ALPHA&status=Processed");
         Assert.NotNull(byCustomerAndStatus);
-        Assert.Single(byCustomerAndStatus);
-        Assert.Equal("INV-SYNC-001", byCustomerAndStatus[0].InvoiceId);
+        Assert.Single(byCustomerAndStatus.Items);
+        Assert.Equal("INV-SYNC-001", byCustomerAndStatus.Items[0].InvoiceId);
     }
 
     [Fact]
@@ -171,9 +180,9 @@ public sealed class InvoicePipelineEndToEndTests(AwsEmulatorFixture emulator)
         Assert.Single(job.Errors);
         Assert.Equal("INV-B-BAD", job.Errors[0].InvoiceId);
 
-        List<InvoiceDto>? betaInvoices = await client.GetFromJsonAsync<List<InvoiceDto>>("/api/v1/invoices?customerId=CUST-BETA&status=Processed");
+        PagedResult<InvoiceDto>? betaInvoices = await client.GetFromJsonAsync<PagedResult<InvoiceDto>>("/api/v1/invoices?customerId=CUST-BETA&status=Processed");
         Assert.NotNull(betaInvoices);
-        Assert.Equal(2, betaInvoices.Count);
+        Assert.Equal(2, betaInvoices.Items.Count);
 
         // Verify DLQ inspection returns sanitized DTOs (no ReceiptHandle) and redrive skips BATCH_ITEM_FAILURE
         List<DeadLetterSummaryDto>? dlqMessages = await client.GetFromJsonAsync<List<DeadLetterSummaryDto>>("/api/v1/dlq");
@@ -181,7 +190,6 @@ public sealed class InvoicePipelineEndToEndTests(AwsEmulatorFixture emulator)
         Assert.Single(dlqMessages);
         Assert.Contains("INV-B-BAD", dlqMessages[0].BodyPreview, StringComparison.Ordinal);
 
-        // Wait briefly for 5s inspection visibility timeout or test redrive directly via API
         // Push a genuinely redrivable transport failure message directly to DLQ and verify redrive handles it safely
         IMessageQueue queue = factory.Services.GetRequiredService<IMessageQueue>();
         await queue.SendToDeadLetterAsync(
@@ -195,8 +203,129 @@ public sealed class InvoicePipelineEndToEndTests(AwsEmulatorFixture emulator)
         Assert.Equal(1, redriveResult.RedrivenCount);
     }
 
+    [Fact]
+    public async Task ApiSecurity_EnforcesOperatorAndAdminApiKeysWithProblemDetails()
+    {
+        WebApplicationFactory<Program> factory = CreateFactory(
+            enableApiSecurity: true,
+            operatorKey: "op-secret-key-123",
+            adminKey: "adm-secret-key-456");
+
+        using (IServiceScope scope = factory.Services.CreateScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<IAwsResourceBootstrapper>().EnsureResourcesAsync();
+        }
+
+        using HttpClient client = factory.CreateClient();
+
+        // Health endpoint remains anonymous
+        HttpResponseMessage healthResp = await client.GetAsync("/health");
+        Assert.Equal(HttpStatusCode.OK, healthResp.StatusCode);
+
+        // Missing key -> 401 ProblemDetails
+        HttpResponseMessage unauthResp = await client.GetAsync("/api/v1/invoices");
+        Assert.Equal(HttpStatusCode.Unauthorized, unauthResp.StatusCode);
+        Assert.Equal("application/problem+json", unauthResp.Content.Headers.ContentType?.MediaType);
+
+        // Operator key can list invoices, but gets 403 on AdminOnly DLQ endpoint
+        using var opInvoicesReq = new HttpRequestMessage(HttpMethod.Get, "/api/v1/invoices");
+        opInvoicesReq.Headers.Add("X-Api-Key", "op-secret-key-123");
+        HttpResponseMessage opInvoicesResp = await client.SendAsync(opInvoicesReq);
+        Assert.Equal(HttpStatusCode.OK, opInvoicesResp.StatusCode);
+
+        using var opDlqReq = new HttpRequestMessage(HttpMethod.Get, "/api/v1/dlq");
+        opDlqReq.Headers.Add("X-Api-Key", "op-secret-key-123");
+        HttpResponseMessage opDlqResp = await client.SendAsync(opDlqReq);
+        Assert.Equal(HttpStatusCode.Forbidden, opDlqResp.StatusCode);
+        Assert.Equal("application/problem+json", opDlqResp.Content.Headers.ContentType?.MediaType);
+
+        // Admin key can access DLQ endpoint
+        using var adminDlqReq = new HttpRequestMessage(HttpMethod.Get, "/api/v1/dlq");
+        adminDlqReq.Headers.Add("X-Api-Key", "adm-secret-key-456");
+        HttpResponseMessage adminDlqResp = await client.SendAsync(adminDlqReq);
+        Assert.Equal(HttpStatusCode.OK, adminDlqResp.StatusCode);
+    }
+
+    [Fact]
+    public async Task ChronologicalGsiPagination_AndPreSignedS3Upload_WorkEndToEnd()
+    {
+        WebApplicationFactory<Program> factory = CreateFactory();
+        using (IServiceScope scope = factory.Services.CreateScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<IAwsResourceBootstrapper>().EnsureResourcesAsync();
+        }
+
+        using HttpClient client = factory.CreateClient();
+
+        // Seed 3 invoices with deterministic spacing for chronological GSI paging
+        for (int i = 1; i <= 3; i++)
+        {
+            var req = new CreateInvoiceRequest($"INV-PAGE-{i}", "CUST-P", "Pager Corp", 100m * i, "BRL", new DateOnly(2026, 12, 20));
+            HttpResponseMessage createResp = await client.PostAsJsonAsync("/api/v1/invoices", req);
+            Assert.Equal(HttpStatusCode.Created, createResp.StatusCode);
+            await Task.Delay(15);
+        }
+
+        // Page 1 (limit=2) -> returns 2 newest items + NextToken
+        PagedResult<InvoiceDto>? page1 = await client.GetFromJsonAsync<PagedResult<InvoiceDto>>("/api/v1/invoices?limit=2");
+        Assert.NotNull(page1);
+        Assert.Equal(2, page1.Items.Count);
+        Assert.False(string.IsNullOrWhiteSpace(page1.NextToken));
+
+        // Page 2 using NextToken -> returns remaining 1 item
+        PagedResult<InvoiceDto>? page2 = await client.GetFromJsonAsync<PagedResult<InvoiceDto>>(
+            $"/api/v1/invoices?limit=2&nextToken={Uri.EscapeDataString(page1.NextToken)}");
+        Assert.NotNull(page2);
+        Assert.Single(page2.Items);
+        Assert.Null(page2.NextToken);
+
+        HashSet<string> allIds = [.. page1.Items.Concat(page2.Items).Select(x => x.InvoiceId)];
+        Assert.Equal(3, allIds.Count);
+
+        // Invalid pagination cursor returns 400 ProblemDetails
+        HttpResponseMessage badCursorResp = await client.GetAsync("/api/v1/invoices?nextToken=invalid-cursor!!!");
+        Assert.Equal(HttpStatusCode.BadRequest, badCursorResp.StatusCode);
+        Assert.Equal("application/problem+json", badCursorResp.Content.Headers.ContentType?.MediaType);
+
+        // Passing an invoices cursor into /api/v1/jobs must fail with 400 ProblemDetails (never 500)
+        HttpResponseMessage crossScopeResp = await client.GetAsync($"/api/v1/jobs?nextToken={Uri.EscapeDataString(page1.NextToken)}");
+        Assert.Equal(HttpStatusCode.BadRequest, crossScopeResp.StatusCode);
+        Assert.Equal("application/problem+json", crossScopeResp.Content.Headers.ContentType?.MediaType);
+
+        // Request pre-signed S3 upload URL and PUT directly to emulated S3
+        HttpResponseMessage preSignResp = await client.PostAsync("/api/v1/batches/upload-url?fileName=presigned-batch.json", content: null);
+        Assert.Equal(HttpStatusCode.OK, preSignResp.StatusCode);
+        PreSignedUploadResult? preSigned = await preSignResp.Content.ReadFromJsonAsync<PreSignedUploadResult>();
+        Assert.NotNull(preSigned);
+        Assert.Equal("PUT", preSigned.HttpMethod);
+
+        using var rawHttp = new HttpClient();
+        using var putReq = new HttpRequestMessage(HttpMethod.Put, preSigned.UploadUrl)
+        {
+            Content = new StringContent("""[{"invoiceId":"INV-PS-1","customerId":"C1","customerName":"PreSign","amount":42.00,"currency":"BRL","issuedAt":"2026-12-20"}]""", Encoding.UTF8, "application/json")
+        };
+        foreach ((string headerName, string headerValue) in preSigned.RequiredHeaders)
+        {
+            if (!string.Equals(headerName, "Content-Type", StringComparison.OrdinalIgnoreCase))
+            {
+                putReq.Headers.TryAddWithoutValidation(headerName, headerValue);
+            }
+        }
+
+        HttpResponseMessage s3PutResp = await rawHttp.SendAsync(putReq);
+        Assert.True(s3PutResp.IsSuccessStatusCode, $"Pre-signed PUT failed with {s3PutResp.StatusCode}");
+
+        // Verify pending job is listed chronologically via BatchJobs recent-created-index GSI
+        PagedResult<BatchJobDto>? jobsPage = await client.GetFromJsonAsync<PagedResult<BatchJobDto>>("/api/v1/jobs?limit=10");
+        Assert.NotNull(jobsPage);
+        Assert.Contains(jobsPage.Items, j => j.JobId == preSigned.JobId && j.Status == "Pending");
+    }
+
     public void Dispose()
     {
-        _factory?.Dispose();
+        foreach (WebApplicationFactory<Program> factory in _factories)
+        {
+            factory.Dispose();
+        }
     }
 }

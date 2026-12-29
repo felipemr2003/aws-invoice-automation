@@ -224,7 +224,8 @@ public sealed class InvoiceBatchFunction : IDisposable
                         if (!string.IsNullOrWhiteSpace(bucket) && !string.IsNullOrWhiteSpace(rawKey))
                         {
                             string decodedKey = WebUtility.UrlDecode(rawKey);
-                            results.Add(new BatchIngestionMessage(string.Empty, bucket, decodedKey, correlationId));
+                            string extractedJobId = ExtractJobIdFromObjectKey(decodedKey);
+                            results.Add(new BatchIngestionMessage(extractedJobId, bucket, decodedKey, correlationId));
                         }
                     }
                 }
@@ -248,6 +249,18 @@ public sealed class InvoiceBatchFunction : IDisposable
         }
 
         return results;
+    }
+
+    private static string ExtractJobIdFromObjectKey(string objectKey)
+    {
+        int slashIdx = objectKey.LastIndexOf('/');
+        string fileName = slashIdx >= 0 ? objectKey[(slashIdx + 1)..] : objectKey;
+        if (fileName.StartsWith("JOB-", StringComparison.Ordinal) && fileName.Length >= 21 && fileName[20] == '-')
+        {
+            return fileName[..20];
+        }
+
+        return string.Empty;
     }
 
     private static string? TryGetString(JsonElement element, string propertyName)

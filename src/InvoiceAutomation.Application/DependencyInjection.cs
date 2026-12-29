@@ -22,6 +22,7 @@ public static class DependencyInjection
 
         services.AddScoped<CreateInvoiceUseCase>();
         services.AddScoped<UploadBatchUseCase>();
+        services.AddScoped<RequestBatchUploadUrlUseCase>();
         services.AddScoped<ProcessBatchFileUseCase>();
         services.AddScoped<QueryInvoicesUseCase>();
         services.AddScoped<QueryBatchJobsUseCase>();

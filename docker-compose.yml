@@ -1,0 +1,37 @@
+services:
+  localstack:
+    image: localstack/localstack:4.2.0
+    ports:
+      - "4566:4566"
+    environment:
+      SERVICES: s3,sqs,dynamodb
+      DEFAULT_REGION: us-east-1
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:4566/_localstack/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    ports:
+      - "8080:8080"
+    depends_on:
+      localstack:
+        condition: service_healthy
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      ApiSecurity__Enabled: "true"
+      ApiSecurity__ApiKey: "${API_KEY:-local-dev-operator-key}"
+      ApiSecurity__AdminApiKey: "${ADMIN_API_KEY:-local-dev-admin-key}"
+      AwsPipeline__ServiceUrl: "http://localstack:4566"
+      AwsPipeline__UseLocalEmulator: "true"
+      AwsPipeline__Region: "us-east-1"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped

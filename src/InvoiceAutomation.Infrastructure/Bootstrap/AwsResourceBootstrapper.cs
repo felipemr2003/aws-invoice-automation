@@ -76,7 +76,7 @@ public sealed class AwsResourceBootstrapper(
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["RedrivePolicy"] = redrivePolicy,
-                ["VisibilityTimeout"] = "60"
+                ["VisibilityTimeout"] = "180"
             },
             cancellationToken);
 
@@ -120,9 +120,11 @@ public sealed class AwsResourceBootstrapper(
                 AttributeDefinitions =
                 [
                     new AttributeDefinition("invoice_id", ScalarAttributeType.S),
+                    new AttributeDefinition("entity_type", ScalarAttributeType.S),
                     new AttributeDefinition("customer_id", ScalarAttributeType.S),
                     new AttributeDefinition("status", ScalarAttributeType.S),
-                    new AttributeDefinition("issued_at", ScalarAttributeType.S)
+                    new AttributeDefinition("issued_at", ScalarAttributeType.S),
+                    new AttributeDefinition("created_at_utc", ScalarAttributeType.S)
                 ],
                 KeySchema =
                 [
@@ -149,6 +151,16 @@ public sealed class AwsResourceBootstrapper(
                             new KeySchemaElement("issued_at", KeyType.RANGE)
                         ],
                         Projection = new Projection { ProjectionType = ProjectionType.ALL }
+                    },
+                    new GlobalSecondaryIndex
+                    {
+                        IndexName = DynamoDbInvoiceRepository.RecentCreatedIndex,
+                        KeySchema =
+                        [
+                            new KeySchemaElement("entity_type", KeyType.HASH),
+                            new KeySchemaElement("created_at_utc", KeyType.RANGE)
+                        ],
+                        Projection = new Projection { ProjectionType = ProjectionType.ALL }
                     }
                 ]
             },
@@ -164,14 +176,31 @@ public sealed class AwsResourceBootstrapper(
                 BillingMode = BillingMode.PAY_PER_REQUEST,
                 AttributeDefinitions =
                 [
-                    new AttributeDefinition("job_id", ScalarAttributeType.S)
+                    new AttributeDefinition("job_id", ScalarAttributeType.S),
+                    new AttributeDefinition("entity_type", ScalarAttributeType.S),
+                    new AttributeDefinition("created_at_utc", ScalarAttributeType.S)
                 ],
                 KeySchema =
                 [
                     new KeySchemaElement("job_id", KeyType.HASH)
+                ],
+                GlobalSecondaryIndexes =
+                [
+                    new GlobalSecondaryIndex
+                    {
+                        IndexName = DynamoDbBatchJobRepository.RecentCreatedIndex,
+                        KeySchema =
+                        [
+                            new KeySchemaElement("entity_type", KeyType.HASH),
+                            new KeySchemaElement("created_at_utc", KeyType.RANGE)
+                        ],
+                        Projection = new Projection { ProjectionType = ProjectionType.ALL }
+                    }
                 ]
             },
             cancellationToken);
+
+        await EnableTtlBestEffortAsync(_options.BatchJobsTableName, "expires_at", cancellationToken);
     }
 
     private async Task EnsureIdempotencyTableAsync(CancellationToken cancellationToken)
@@ -192,15 +221,20 @@ public sealed class AwsResourceBootstrapper(
             },
             cancellationToken);
 
+        await EnableTtlBestEffortAsync(_options.IdempotencyTableName, "expires_at", cancellationToken);
+    }
+
+    private async Task EnableTtlBestEffortAsync(string tableName, string attributeName, CancellationToken cancellationToken)
+    {
         try
         {
             await dynamoDb.UpdateTimeToLiveAsync(
                 new UpdateTimeToLiveRequest
                 {
-                    TableName = _options.IdempotencyTableName,
+                    TableName = tableName,
                     TimeToLiveSpecification = new TimeToLiveSpecification
                     {
-                        AttributeName = "expires_at",
+                        AttributeName = attributeName,
                         Enabled = true
                     }
                 },
@@ -208,7 +242,7 @@ public sealed class AwsResourceBootstrapper(
         }
         catch (AmazonDynamoDBException ex)
         {
-            logger.LogWarning(ex, "Could not enable TTL on {TableName} (may already be enabled).", _options.IdempotencyTableName);
+            logger.LogWarning(ex, "Could not enable TTL on {TableName}.{Attribute} (may already be enabled).", tableName, attributeName);
         }
     }
 

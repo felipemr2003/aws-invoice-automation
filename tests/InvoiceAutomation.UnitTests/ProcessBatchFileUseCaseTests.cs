@@ -43,8 +43,8 @@ public sealed class ProcessBatchFileUseCaseTests
             ]
             """;
 
-        _storage.DownloadTextAsync("my-bucket", key, Arg.Any<long>(), Arg.Any<CancellationToken>())
-            .Returns(json);
+        _storage.DownloadWithMetadataAsync("my-bucket", key, Arg.Any<long>(), Arg.Any<CancellationToken>())
+            .Returns(new DownloadedBatchObject(json, new Dictionary<string, string>()));
         _invoiceRepo.TryInsertAsync(Arg.Is<Invoice>(i => i.InvoiceId == "INV-1"), Arg.Any<CancellationToken>()).Returns(true);
         _invoiceRepo.TryInsertAsync(Arg.Is<Invoice>(i => i.InvoiceId == "INV-2"), Arg.Any<CancellationToken>()).Returns(false);
 
@@ -78,7 +78,8 @@ public sealed class ProcessBatchFileUseCaseTests
             ]
             """;
 
-        _storage.DownloadTextAsync("my-bucket", key, Arg.Any<long>(), Arg.Any<CancellationToken>()).Returns(json);
+        _storage.DownloadWithMetadataAsync("my-bucket", key, Arg.Any<long>(), Arg.Any<CancellationToken>())
+            .Returns(new DownloadedBatchObject(json, new Dictionary<string, string>()));
 
         BatchJobDto result = await _sut.ExecuteAsync("my-bucket", key, "JOB-AMT");
 
@@ -100,7 +101,8 @@ public sealed class ProcessBatchFileUseCaseTests
             ]
             """;
 
-        _storage.DownloadTextAsync("my-bucket", key, Arg.Any<long>(), Arg.Any<CancellationToken>()).Returns(json);
+        _storage.DownloadWithMetadataAsync("my-bucket", key, Arg.Any<long>(), Arg.Any<CancellationToken>())
+            .Returns(new DownloadedBatchObject(json, new Dictionary<string, string>()));
 
         BatchJobDto result = await _sut.ExecuteAsync("my-bucket", key, "JOB-TYPES");
 
@@ -122,7 +124,7 @@ public sealed class ProcessBatchFileUseCaseTests
 
         Assert.Equal("Completed", result.Status);
         Assert.Equal(1, result.SucceededCount);
-        await _storage.DidNotReceive().DownloadTextAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<CancellationToken>());
+        await _storage.DidNotReceive().DownloadWithMetadataAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<CancellationToken>());
     }
 
     [Fact]
@@ -131,14 +133,14 @@ public sealed class ProcessBatchFileUseCaseTests
         BatchJobDto result = await _sut.ExecuteAsync("attacker-bucket", "incoming/evil.json", "JOB-EVIL");
 
         Assert.Equal("Failed", result.Status);
-        await _storage.DidNotReceive().DownloadTextAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<CancellationToken>());
+        await _storage.DidNotReceive().DownloadWithMetadataAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<CancellationToken>());
         await _queue.Received(1).SendToDeadLetterAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
     }
 
     [Fact]
     public async Task ExecuteAsync_MissingS3Object_MarksJobFailedWithoutRetrying()
     {
-        _storage.DownloadTextAsync("my-bucket", "incoming/missing.json", Arg.Any<long>(), Arg.Any<CancellationToken>())
+        _storage.DownloadWithMetadataAsync("my-bucket", "incoming/missing.json", Arg.Any<long>(), Arg.Any<CancellationToken>())
             .ThrowsAsync(new BatchObjectNotFoundException("my-bucket", "incoming/missing.json"));
 
         BatchJobDto result = await _sut.ExecuteAsync("my-bucket", "incoming/missing.json", "JOB-MISSING");
@@ -153,8 +155,8 @@ public sealed class ProcessBatchFileUseCaseTests
     [Fact]
     public async Task ExecuteAsync_MalformedJsonFile_MarksJobFailedAndSendsToDlq()
     {
-        _storage.DownloadTextAsync("my-bucket", "incoming/broken.json", Arg.Any<long>(), Arg.Any<CancellationToken>())
-            .Returns("{ not valid json");
+        _storage.DownloadWithMetadataAsync("my-bucket", "incoming/broken.json", Arg.Any<long>(), Arg.Any<CancellationToken>())
+            .Returns(new DownloadedBatchObject("{ not valid json", new Dictionary<string, string>()));
 
         BatchJobDto result = await _sut.ExecuteAsync("my-bucket", "incoming/broken.json", "JOB-BROKEN");
 

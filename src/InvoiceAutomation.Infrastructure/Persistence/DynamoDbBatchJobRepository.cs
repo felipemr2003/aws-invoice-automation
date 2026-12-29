@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using Amazon.DynamoDBv2;
 using Amazon.DynamoDBv2.Model;
+using InvoiceAutomation.Application.Models;
 using InvoiceAutomation.Application.Ports;
 using InvoiceAutomation.Domain.Entities;
 using InvoiceAutomation.Domain.Enums;
@@ -14,6 +15,9 @@ public sealed class DynamoDbBatchJobRepository(
     IAmazonDynamoDB dynamoDb,
     IOptions<AwsPipelineOptions> options) : IBatchJobRepository
 {
+    public const string RecentCreatedIndex = "recent-created-index";
+    public const string BatchJobEntityType = "BATCH_JOB";
+
     private readonly AwsPipelineOptions _options = options.Value;
 
     public async Task SaveAsync(BatchJob job, CancellationToken cancellationToken = default)
@@ -21,6 +25,7 @@ public sealed class DynamoDbBatchJobRepository(
         var item = new Dictionary<string, AttributeValue>(StringComparer.Ordinal)
         {
             ["job_id"] = new() { S = job.JobId },
+            ["entity_type"] = new() { S = BatchJobEntityType },
             ["bucket_name"] = new() { S = job.BucketName },
             ["object_key"] = new() { S = job.ObjectKey },
             ["file_sha256"] = new() { S = job.FileSha256 },
@@ -42,6 +47,11 @@ public sealed class DynamoDbBatchJobRepository(
         if (!string.IsNullOrWhiteSpace(job.FailureReason))
         {
             item["failure_reason"] = new() { S = job.FailureReason };
+        }
+
+        if (job.ExpiresAtUnixSeconds.HasValue)
+        {
+            item["expires_at"] = new() { N = job.ExpiresAtUnixSeconds.Value.ToString(CultureInfo.InvariantCulture) };
         }
 
         await dynamoDb.PutItemAsync(
@@ -69,23 +79,31 @@ public sealed class DynamoDbBatchJobRepository(
         return response.IsItemSet && response.Item.Count > 0 ? FromItem(response.Item) : null;
     }
 
-    public async Task<IReadOnlyList<BatchJob>> ListRecentAsync(int limit = 50, CancellationToken cancellationToken = default)
+    public async Task<PagedResult<BatchJob>> ListRecentAsync(
+        int limit = 50,
+        string? nextToken = null,
+        CancellationToken cancellationToken = default)
     {
-        ScanResponse response = await dynamoDb.ScanAsync(
-            new ScanRequest
+        const string scope = "jobs:recent";
+        QueryResponse response = await dynamoDb.QueryAsync(
+            new QueryRequest
             {
                 TableName = _options.BatchJobsTableName,
-                Limit = Math.Max(limit, 100)
+                IndexName = RecentCreatedIndex,
+                KeyConditionExpression = "entity_type = :entityType",
+                ExpressionAttributeValues = new Dictionary<string, AttributeValue>(StringComparer.Ordinal)
+                {
+                    [":entityType"] = new() { S = BatchJobEntityType }
+                },
+                ScanIndexForward = false,
+                Limit = limit,
+                ExclusiveStartKey = DynamoDbCursorCodec.Decode(nextToken, scope, _options.CursorSigningKey)
             },
             cancellationToken);
 
-        return
-        [
-            .. response.Items
-                .Select(FromItem)
-                .OrderByDescending(j => j.CreatedAtUtc)
-                .Take(limit)
-        ];
+        return new PagedResult<BatchJob>(
+            [.. response.Items.Select(FromItem)],
+            DynamoDbCursorCodec.Encode(response.LastEvaluatedKey, scope, _options.CursorSigningKey));
     }
 
     private static BatchJob FromItem(Dictionary<string, AttributeValue> item)
@@ -99,6 +117,9 @@ public sealed class DynamoDbBatchJobRepository(
             : null;
         string? failureReason = item.TryGetValue("failure_reason", out AttributeValue? reasonVal)
             ? reasonVal.S
+            : null;
+        long? expiresAt = item.TryGetValue("expires_at", out AttributeValue? expVal) && long.TryParse(expVal.N, CultureInfo.InvariantCulture, out long parsedExp)
+            ? parsedExp
             : null;
 
         return BatchJob.Rehydrate(
@@ -115,6 +136,7 @@ public sealed class DynamoDbBatchJobRepository(
             errors,
             DateTimeOffset.Parse(item["created_at_utc"].S, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
             completedAtUtc,
-            failureReason);
+            failureReason,
+            expiresAt);
     }
 }

@@ -22,13 +22,21 @@ public interface IInvoiceRepository
 
     Task<Invoice?> GetByIdAsync(string invoiceId, CancellationToken cancellationToken = default);
 
-    Task<IReadOnlyList<Invoice>> QueryByCustomerAsync(
+    Task<PagedResult<Invoice>> QueryByCustomerAsync(
         string customerId,
         InvoiceStatus? status = null,
         int limit = 50,
+        string? nextToken = null,
         CancellationToken cancellationToken = default);
 
-    Task<IReadOnlyList<Invoice>> QueryByStatusAsync(InvoiceStatus status, int limit = 50, CancellationToken cancellationToken = default);
+    Task<PagedResult<Invoice>> QueryByStatusAsync(
+        InvoiceStatus status,
+        int limit = 50,
+        string? nextToken = null,
+        CancellationToken cancellationToken = default);
 
-    Task<IReadOnlyList<Invoice>> ListRecentAsync(int limit = 50, CancellationToken cancellationToken = default);
+    Task<PagedResult<Invoice>> ListRecentAsync(
+        int limit = 50,
+        string? nextToken = null,
+        CancellationToken cancellationToken = default);
 }
