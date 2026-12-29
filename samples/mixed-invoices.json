@@ -1,0 +1,34 @@
+[
+  {
+    "invoiceId": "INV-MIX-0001",
+    "customerId": "CUST-GAMMA",
+    "customerName": "Gamma Retail S.A.",
+    "amount": 450.00,
+    "currency": "BRL",
+    "issuedAt": "2026-12-22"
+  },
+  {
+    "invoiceId": "INV-MIX-0001",
+    "customerId": "CUST-GAMMA",
+    "customerName": "Gamma Retail S.A.",
+    "amount": 450.00,
+    "currency": "BRL",
+    "issuedAt": "2026-12-22"
+  },
+  {
+    "invoiceId": "INV-BAD-AMOUNT",
+    "customerId": "CUST-GAMMA",
+    "customerName": "Gamma Retail S.A.",
+    "amount": -10.00,
+    "currency": "BRL",
+    "issuedAt": "2026-12-22"
+  },
+  {
+    "invoiceId": "INV-BAD-DATE",
+    "customerId": "CUST-GAMMA",
+    "customerName": "Gamma Retail S.A.",
+    "amount": 100.00,
+    "currency": "BRL",
+    "issuedAt": "22/12/2026"
+  }
+]
