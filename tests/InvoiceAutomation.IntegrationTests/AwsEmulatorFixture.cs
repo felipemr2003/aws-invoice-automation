@@ -37,6 +37,22 @@ public sealed class AwsEmulatorFixture : IAsyncLifetime
         _motoProcess = Process.Start(startInfo)
             ?? throw new InvalidOperationException($"Failed to start moto_server from '{motoExe}'.");
 
+        var stderrTail = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        _motoProcess.OutputDataReceived += (_, _) => { };
+        _motoProcess.ErrorDataReceived += (_, e) =>
+        {
+            if (e.Data is not null)
+            {
+                stderrTail.Enqueue(e.Data);
+                while (stderrTail.Count > 50)
+                {
+                    stderrTail.TryDequeue(out string? _);
+                }
+            }
+        };
+        _motoProcess.BeginOutputReadLine();
+        _motoProcess.BeginErrorReadLine();
+
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
         DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(20);
 
@@ -44,7 +60,7 @@ public sealed class AwsEmulatorFixture : IAsyncLifetime
         {
             if (_motoProcess.HasExited)
             {
-                string stderr = await _motoProcess.StandardError.ReadToEndAsync();
+                string stderr = string.Join(Environment.NewLine, stderrTail);
                 throw new InvalidOperationException($"moto_server exited prematurely: {stderr}");
             }
 

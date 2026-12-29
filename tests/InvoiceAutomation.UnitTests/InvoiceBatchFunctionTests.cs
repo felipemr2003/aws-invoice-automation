@@ -21,7 +21,7 @@ public sealed class InvoiceBatchFunctionTests
         const string s3NotificationBody = """
             {
               "Records": [
-                { "s3": { "bucket": { "name": "raw-bucket" }, "object": { "key": "incoming/file+1.json" } } },
+                { "s3": { "bucket": { "name": "raw-bucket" }, "object": { "key": "incoming/2026/12/29/JOB-0123456789abcdef-file+1.json" } } },
                 { "s3": { "bucket": { "name": "raw-bucket" }, "object": { "key": "incoming/file%202.json" } } }
               ]
             }
@@ -31,7 +31,9 @@ public sealed class InvoiceBatchFunctionTests
 
         Assert.False(isTestEvent);
         Assert.Equal(2, targets.Count);
-        Assert.Equal("incoming/file 1.json", targets[0].ObjectKey);
+        Assert.Equal("JOB-0123456789abcdef", targets[0].JobId);
+        Assert.Equal("incoming/2026/12/29/JOB-0123456789abcdef-file 1.json", targets[0].ObjectKey);
+        Assert.Equal(string.Empty, targets[1].JobId);
         Assert.Equal("incoming/file 2.json", targets[1].ObjectKey);
     }
 
@@ -78,9 +80,9 @@ public sealed class InvoiceBatchFunctionTests
         IBatchJobRepository jobRepo = Substitute.For<IBatchJobRepository>();
         IMessageQueue queue = Substitute.For<IMessageQueue>();
 
-        storage.DownloadTextAsync("bucket", "incoming/ok.json", Arg.Any<long>(), Arg.Any<CancellationToken>())
-            .Returns("[]");
-        storage.DownloadTextAsync("bucket", "incoming/transient.json", Arg.Any<long>(), Arg.Any<CancellationToken>())
+        storage.DownloadWithMetadataAsync("bucket", "incoming/ok.json", Arg.Any<long>(), Arg.Any<CancellationToken>())
+            .Returns(new DownloadedBatchObject("[]", new Dictionary<string, string>()));
+        storage.DownloadWithMetadataAsync("bucket", "incoming/transient.json", Arg.Any<long>(), Arg.Any<CancellationToken>())
             .ThrowsAsync(new HttpRequestException("Simulated S3 outage"));
 
         var services = new ServiceCollection();
