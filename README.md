@@ -1,6 +1,6 @@
 # AWS Invoice Automation (.NET 10)
 
-Pipeline backend serverless e orientado a eventos na AWS para **ingestão, validação, processamento assíncrono em lote, idempotência e operação via CLI/API de Notas Fiscais (Invoices)**, construído em **.NET 10 (LTS)** com Clean Architecture.
+Pipeline backend serverless e orientado a eventos na AWS para **ingestão, validação, processamento assíncrono em lote, idempotência transacional, paginação por cursor, segurança por API Key, Infraestrutura como Código (Terraform) e operação via CLI/API de Notas Fiscais (Invoices)**, construído em **.NET 10 (LTS)** com Clean Architecture.
 
 ---
 
@@ -10,51 +10,59 @@ Pipeline backend serverless e orientado a eventos na AWS para **ingestão, valid
 flowchart LR
     subgraph Entry["Pontos de Entrada"]
         CLI["CLI .NET (aws-invoice)"]
-        HTTP["Minimal API / API Gateway HTTP API"]
+        HTTP["API Gateway HTTP API + Minimal API (.NET 10 Lambda)"]
+    end
+
+    subgraph Security["Autenticação & Isolamento"]
+        AUTH["API Key Auth (FixedTimeEquals) • OperatorOnly / AdminOnly"]
     end
 
     subgraph Async["Pipeline Assíncrono em Lote"]
-        S3["S3 Bucket (raw-invoices)"]
+        S3["S3 Bucket (raw-invoices • SSE + TLS + Versioning)"]
         SQS["SQS Ingestion Queue"]
-        DLQ["SQS Dead-Letter Queue"]
-        Worker["Lambda Worker (SQSBatchResponse / ReportBatchItemFailures)"]
+        DLQ["SQS Dead-Letter Queue (14d + CloudWatch Alarm)"]
+        Worker["Lambda Worker (.NET 10 arm64 • ReportBatchItemFailures)"]
     end
 
-    subgraph Storage["Persistência DynamoDB"]
-        TInv["Tabela Invoices + GSIs (customer / status)"]
-        TJobs["Tabela BatchJobs (auditoria de lotes)"]
-        TIdem["Tabela Idempotency (TTL)"]
+    subgraph Storage["Persistência DynamoDB (Zero Scan)"]
+        TInv["Invoices + GSIs (customer / status / recent-created)"]
+        TJobs["BatchJobs + GSI (recent-created) + TTL"]
+        TIdem["Idempotency + TTL (TransactWriteItems)"]
     end
 
     CLI --> S3
     CLI --> SQS
     CLI --> TInv
     CLI --> DLQ
-    HTTP --> TInv
-    HTTP --> TIdem
-    HTTP --> S3
-    HTTP --> SQS
-    HTTP --> DLQ
-    S3 -->|"s3:ObjectCreated:.json / BatchMessage"| SQS
+    HTTP --> AUTH
+    AUTH --> TInv
+    AUTH --> TIdem
+    AUTH -->|"Direct ou Pre-Signed PUT"| S3
+    AUTH -->|"AdminOnly"| DLQ
+    S3 -->|"s3:ObjectCreated:incoming/*.json"| SQS
     SQS --> Worker
-    Worker -->|"Itens válidos (idempotentes)"| TInv
+    Worker -->|"Concorrência limitada + idempotência"| TInv
     Worker -->|"Resumo e erros do lote"| TJobs
     Worker -->|"Itens inválidos / falhas"| DLQ
 ```
 
 ### Principais Decisões de Engenharia
 
-- **.NET 10 (LTS) + Clean Architecture (`Domain` → `Application` → `Infrastructure` → `Worker` / `Api` / `Cli`)**: regras de negócio e validação estrita totalmente desacopladas do AWS SDK.
-- **Idempotência de Ponta a Ponta**:
-  - Na ingestão síncrona (`POST /api/v1/invoices` e `invoices create`): suporte ao header/opção `Idempotency-Key` com hash SHA-256 do payload canônico (retorna *replay* se o payload for idêntico e `409 Conflict` se o payload divergir).
-  - Na persistência DynamoDB: `PutItem` atômico com `ConditionExpression = "attribute_not_exists(invoice_id)"`, evitando sobrescritas silenciosas em reprocessamentos.
-- **Resiliência e Falhas Parciais no Pipeline Assíncrono**:
-  - Handler Lambda real (`InvoiceBatchFunction`) com suporte a **`ReportBatchItemFailures`**, múltiplos registros por evento S3 e `UrlDecode` correto da chave do objeto.
-  - Um registro corrompido dentro de um lote JSON **não derruba o lote inteiro**: os itens válidos são persistidos, duplicatas são contabilizadas, os erros ficam rastreados no `BatchJob` e o registro inválido é enviado à **Dead-Letter Queue (DLQ)** para inspeção e *redrive*.
-- **Consultas Eficientes em DynamoDB (GSIs)**:
-  - Busca O(1) por `invoice_id` e consultas por `customer_id` (`customer-issued-index`) e `status` (`status-issued-index`), evitando `Scan` desnecessário em consultas filtradas.
-- **Execução Local 100% Sem Docker (e Compatível com LocalStack/AWS)**:
-  - Usa o protocolo real do AWS SDK (`AWS_ENDPOINT_URL=http://localhost:4566`), funcionando localmente com `moto_server` (sem exigir Docker Desktop) e no CI do GitHub Actions contra **LocalStack** real.
+- **.NET 10 (LTS) + Clean Architecture (`Domain` → `Application` → `Infrastructure` → `Worker` / `Api` / `Cli`)**: domínio e casos de uso 100% desacoplados do AWS SDK.
+- **Segurança *Fail-Closed* por API Key**:
+  - Comparação em tempo constante (`CryptographicOperations.FixedTimeEquals` sobre SHA-256) com separação de papéis: `OperatorOnly` (`/api/v1/invoices*`, `/api/v1/batches*`, `/api/v1/jobs*`) e `AdminOnly` (`/api/v1/dlq*`).
+  - `GET /health` anônimo; `/api/v1/admin/bootstrap` existe apenas em `Development` (produção usa Terraform).
+- **Idempotência Transacional + TTL**:
+  - `TransactWriteItems` atômico em `Invoices` + `Idempotency` com `Idempotency-Key` e hash SHA-256 canônico (evita *race conditions* e falhas parciais).
+- **Zero `ScanAsync` + Paginação por Cursor (`nextToken`)**:
+  - GSIs cronológicos (`recent-created-index`) em `Invoices` e `BatchJobs` com cursores opacos Base64Url validados (`DynamoDbCursorCodec`), além de `customer-issued-index` e `status-issued-index`.
+- **Upload Direto e S3 Pre-Signed URL**:
+  - Suporta tanto upload direto (com limite de streaming `413 Payload Too Large`) quanto `POST /api/v1/batches/upload-url` / `aws-invoice batch presign` para lotes grandes diretamente no S3 (contornando o limite síncrono de 6 MB da AWS Lambda).
+- **Resiliência e Processamento Concorrente no Worker**:
+  - Lambda Handler real de 2 parâmetros (`FunctionHandlerAsync(SQSEvent, ILambdaContext)`) com cancelamento por deadline (`context.RemainingTime`), `ReportBatchItemFailures`, `Parallel.ForEachAsync` com concorrência limitada, proteção contra amplificação no redrive da DLQ e `s3:TestEvent`.
+- **Infraestrutura como Código (Terraform) + Docker/LocalStack**:
+  - Módulos Terraform em [infra/terraform](infra/terraform) (`storage`, `messaging`, `database`, `compute`) com IAM *least-privilege*, S3 TLS+SSE+versionamento, SQS+DLQ 14 dias, Lambdas `arm64`, API Gateway HTTP API e alarme CloudWatch de DLQ.
+  - Containers multi-stage *non-root* ([docker/Dockerfile.api](docker/Dockerfile.api), [docker/Dockerfile.worker](docker/Dockerfile.worker)) e [docker-compose.yml](docker-compose.yml) com LocalStack.
 
 ---
 
@@ -63,27 +71,26 @@ flowchart LR
 ```text
 aws-invoice-automation/
 ├── src/
-│   ├── InvoiceAutomation.Domain/          # Entidades, validações de domínio e exceções tipadas
-│   ├── InvoiceAutomation.Application/     # Ports (interfaces), DTOs e casos de uso
-│   ├── InvoiceAutomation.Infrastructure/  # Adapters AWS SDK (S3, SQS, DynamoDB) e Bootstrap
-│   ├── InvoiceAutomation.Worker/          # Lambda Handler SQS/S3 + runner local de fila
-│   ├── InvoiceAutomation.Api/             # ASP.NET Core Minimal API (pronta para AWS Lambda HTTP API)
+│   ├── InvoiceAutomation.Domain/          # Entidades, invariantes e exceções tipadas
+│   ├── InvoiceAutomation.Application/     # Ports, DTOs paginados e casos de uso
+│   ├── InvoiceAutomation.Infrastructure/  # Adapters AWS SDK (S3, SQS, DynamoDB, CursorCodec)
+│   ├── InvoiceAutomation.Worker/          # Lambda Handler SQS/S3 (2-arg) + runner local
+│   ├── InvoiceAutomation.Api/             # Minimal API (.NET 10 Lambda) + Auth API Key
 │   └── InvoiceAutomation.Cli/             # CLI operacional com Spectre.Console (aws-invoice)
 ├── tests/
-│   ├── InvoiceAutomation.UnitTests/       # Testes unitários (Domain, UseCases, Lambda Handler)
-│   └── InvoiceAutomation.IntegrationTests/# Testes E2E contra S3, SQS, DLQ e DynamoDB emulados
-├── samples/                               # Lotes JSON de exemplo (válidos e mistos com erro/duplicata)
-├── scripts/                               # Script PowerShell para subir emulador AWS local (moto_server)
-└── .github/workflows/ci.yml               # Pipeline CI com build, unit tests e LocalStack E2E
+│   ├── InvoiceAutomation.UnitTests/       # Testes unitários (Domain, UseCases, Codec, Worker)
+│   └── InvoiceAutomation.IntegrationTests/# Testes E2E (Auth, Paginação, Pre-Signed S3, DLQ)
+├── infra/terraform/                       # IaC modular AWS (storage, messaging, database, compute)
+├── docker/                                # Dockerfiles multi-stage non-root (API & Worker)
+├── docker-compose.yml                     # Ambiente LocalStack + API via Docker
+├── samples/                               # Lotes JSON de exemplo (válidos e mistos)
+├── scripts/                               # Emulador AWS local sem Docker (moto_server)
+└── .github/workflows/ci.yml               # CI: .NET 10 + LocalStack + Terraform + Docker
 ```
 
 ---
 
 ## Como Executar Localmente (Sem Docker)
-
-### Pré-requisitos
-- **.NET 10 SDK** (ou superior com runtime .NET 10)
-- **Python 3.12+** (apenas para rodar o emulador local `moto_server`, instalado em `.venv/` dentro do próprio repositório)
 
 ### 1. Subir o emulador AWS local (S3, SQS, DynamoDB)
 
@@ -91,69 +98,62 @@ aws-invoice-automation/
 .\scripts\start-aws-emulator.ps1
 ```
 
-Isso sobe o emulador AWS em `http://127.0.0.1:4566`.
-
-### 2. Provisionar recursos AWS (Bucket S3, Filas SQS + DLQ e Tabelas DynamoDB + GSIs)
+### 2. Provisionar recursos AWS e operar via CLI
 
 ```powershell
+# Provisionar S3, SQS + DLQ e DynamoDB (+ GSIs + TTL)
 dotnet run --project src/InvoiceAutomation.Cli -- bootstrap --endpoint http://127.0.0.1:4566
-```
 
-### 3. Operar o pipeline via CLI
-
-```powershell
-# Enviar lote misto (válidas + duplicata + inválidas) para o S3, enfileirar no SQS e processar
+# Enviar lote misto, enfileirar no SQS e processar com o Worker
 dotnet run --project src/InvoiceAutomation.Cli -- batch upload samples/mixed-invoices.json --process --endpoint http://127.0.0.1:4566
 
-# Listar notas processadas filtrando por cliente (via DynamoDB GSI)
+# Gerar URL pré-assinada do S3 para upload direto de lotes grandes
+dotnet run --project src/InvoiceAutomation.Cli -- batch presign large-batch.json --endpoint http://127.0.0.1:4566
+
+# Listar notas paginadas por cursor (sem Scan) ou filtradas por cliente (GSI)
+dotnet run --project src/InvoiceAutomation.Cli -- invoices list --limit 10 --endpoint http://127.0.0.1:4566
 dotnet run --project src/InvoiceAutomation.Cli -- invoices list --customer CUST-GAMMA --endpoint http://127.0.0.1:4566
 
-# Criar nota síncrona com Idempotency-Key
-dotnet run --project src/InvoiceAutomation.Cli -- invoices create `
-  --id INV-CLI-001 --customer-id CUST-ACME --customer-name "Acme Ltda" `
-  --amount 599.90 --currency BRL --issued-at 2026-12-22 `
-  --idempotency-key req-001 --endpoint http://127.0.0.1:4566
-
-# Consultar histórico de lotes (BatchJobs) e inspecionar erros na DLQ
-dotnet run --project src/InvoiceAutomation.Cli -- jobs list --endpoint http://127.0.0.1:4566
+# Consultar jobs e inspecionar/redrivar a DLQ
+dotnet run --project src/InvoiceAutomation.Cli -- jobs list --limit 10 --endpoint http://127.0.0.1:4566
 dotnet run --project src/InvoiceAutomation.Cli -- dlq inspect --endpoint http://127.0.0.1:4566
 ```
 
-> Todos os comandos da CLI aceitam `--json` para integração com scripts e pipelines CI/CD.
-
-### 4. Subir a Minimal API (opcional)
+### 3. Executar com Docker Compose (opcional)
 
 ```powershell
-dotnet run --project src/InvoiceAutomation.Api
+docker compose up --build
 ```
 
-Endpoints principais:
-- `GET /health`
-- `POST /api/v1/invoices` (aceita header `Idempotency-Key` e `X-Correlation-Id`)
-- `GET /api/v1/invoices/{invoiceId}`
-- `GET /api/v1/invoices?customerId=...&status=...`
-- `POST /api/v1/batches/upload?fileName=...`
-- `GET /api/v1/jobs` e `GET /api/v1/jobs/{jobId}`
-- `GET /api/v1/dlq` e `POST /api/v1/dlq/redrive`
+A API fica disponível em `http://localhost:8080` exigindo `X-Api-Key: local-dev-operator-key` (ou `local-dev-admin-key` para `/api/v1/dlq*`).
+
+---
+
+## Provisionamento na AWS (Terraform)
+
+```bash
+cd infra/terraform
+terraform init
+terraform plan -var="api_key=$OPERATOR_KEY" -var="admin_api_key=$ADMIN_KEY"
+terraform apply -var="api_key=$OPERATOR_KEY" -var="admin_api_key=$ADMIN_KEY"
+```
 
 ---
 
 ## Testes Automatizados
 
-Os testes de integração sobem automaticamente uma instância isolada do `moto_server` (ou usam `AWS_ENDPOINT_URL` quando apontado para LocalStack):
-
 ```powershell
-dotnet build AwsInvoiceAutomation.sln
-dotnet test AwsInvoiceAutomation.sln --verbosity normal
+dotnet build AwsInvoiceAutomation.sln --configuration Release
+dotnet test AwsInvoiceAutomation.sln --configuration Release --verbosity normal
 ```
 
 ---
 
 ## Roadmap
 
-- [x] **V1 — Core Serverless & CLI (.NET 10):** Clean Architecture, validação de domínio, idempotência, S3 → SQS → Lambda Worker → DynamoDB com GSIs, tracking de BatchJobs, DLQ + redrive, CLI Spectre.Console, Minimal API, testes unitários e E2E, CI no GitHub Actions.
-- [ ] **V2 — Produção & IaC:** Módulos **Terraform** (IAM *least-privilege*, S3 SSE + versionamento, SQS + DLQ, DynamoDB, Lambdas, API Gateway HTTP API, CloudWatch Alarms), autenticação por API Key na API, `Dockerfile` multi-stage *non-root* + `docker-compose.yml` com LocalStack, validação Terraform no CI.
-- [ ] **V3 — Polimento & Operação Avançada:** Métricas estruturadas/EMF, relatórios de auditoria na CLI, testes de carga/falha transitória e guia de deploy real na AWS.
+- [x] **V1 — Core Serverless & CLI (.NET 10):** Clean Architecture, validação de domínio, idempotência transacional, S3 → SQS → Lambda Worker → DynamoDB com GSIs, BatchJobs, DLQ + redrive seguro, CLI Spectre.Console, Minimal API, testes unitários/E2E e CI LocalStack.
+- [x] **V2 — Produção, Segurança & IaC:** Autenticação API Key (`OperatorOnly` / `AdminOnly`), eliminação total de `ScanAsync` com GSIs cronológicos + paginação por cursor (`nextToken`), S3 Pre-Signed Upload URL, processamento concorrente limitado no Worker, Terraform modular completo (`storage`, `messaging`, `database`, `compute`), Dockerfiles multi-stage *non-root* + `docker-compose.yml` e validação Terraform/Docker no CI.
+- [ ] **V3 — Observabilidade Avançada & Deploy Real:** Métricas CloudWatch EMF, relatórios de auditoria/exportação na CLI, testes de carga e pipeline CD de empacotamento/deploy das Lambdas `arm64`.
 
 ---
 

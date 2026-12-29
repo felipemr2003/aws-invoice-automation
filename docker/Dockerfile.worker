@@ -1,0 +1,32 @@
+# syntax=docker/dockerfile:1
+
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+WORKDIR /src
+
+COPY .editorconfig Directory.Build.props Directory.Packages.props ./
+COPY src/InvoiceAutomation.Domain/InvoiceAutomation.Domain.csproj src/InvoiceAutomation.Domain/
+COPY src/InvoiceAutomation.Application/InvoiceAutomation.Application.csproj src/InvoiceAutomation.Application/
+COPY src/InvoiceAutomation.Infrastructure/InvoiceAutomation.Infrastructure.csproj src/InvoiceAutomation.Infrastructure/
+COPY src/InvoiceAutomation.Worker/InvoiceAutomation.Worker.csproj src/InvoiceAutomation.Worker/
+
+RUN dotnet restore src/InvoiceAutomation.Worker/InvoiceAutomation.Worker.csproj
+
+COPY src/InvoiceAutomation.Domain/ src/InvoiceAutomation.Domain/
+COPY src/InvoiceAutomation.Application/ src/InvoiceAutomation.Application/
+COPY src/InvoiceAutomation.Infrastructure/ src/InvoiceAutomation.Infrastructure/
+COPY src/InvoiceAutomation.Worker/ src/InvoiceAutomation.Worker/
+
+RUN dotnet publish src/InvoiceAutomation.Worker/InvoiceAutomation.Worker.csproj \
+    --configuration Release \
+    --no-restore \
+    --output /app/publish
+
+FROM public.ecr.aws/lambda/dotnet:10 AS runtime
+WORKDIR /var/task
+
+ENV DOTNET_EnableDiagnostics=0
+
+COPY --from=build /app/publish .
+RUN chmod -R a+rX /var/task
+
+CMD ["InvoiceAutomation.Worker::InvoiceAutomation.Worker.InvoiceBatchFunction::FunctionHandlerAsync"]
