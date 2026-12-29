@@ -17,30 +17,40 @@ public sealed class QueryInvoicesUseCase(IInvoiceRepository invoiceRepository)
         return invoice is null ? null : InvoiceDto.FromEntity(invoice);
     }
 
-    public async Task<IReadOnlyList<InvoiceDto>> QueryAsync(
+    public async Task<PagedResult<InvoiceDto>> QueryAsync(
         InvoiceQueryFilter filter,
         CancellationToken cancellationToken = default)
     {
         int clampedLimit = Math.Clamp(filter.Limit, 1, 200);
-        IReadOnlyList<Invoice> items;
+        PagedResult<Invoice> page;
 
         if (!string.IsNullOrWhiteSpace(filter.CustomerId))
         {
-            items = await invoiceRepository.QueryByCustomerAsync(
+            page = await invoiceRepository.QueryByCustomerAsync(
                 filter.CustomerId.Trim(),
                 filter.Status,
                 clampedLimit,
+                filter.NextToken,
                 cancellationToken);
         }
         else if (filter.Status.HasValue)
         {
-            items = await invoiceRepository.QueryByStatusAsync(filter.Status.Value, clampedLimit, cancellationToken);
+            page = await invoiceRepository.QueryByStatusAsync(
+                filter.Status.Value,
+                clampedLimit,
+                filter.NextToken,
+                cancellationToken);
         }
         else
         {
-            items = await invoiceRepository.ListRecentAsync(clampedLimit, cancellationToken);
+            page = await invoiceRepository.ListRecentAsync(
+                clampedLimit,
+                filter.NextToken,
+                cancellationToken);
         }
 
-        return [.. items.Select(InvoiceDto.FromEntity)];
+        return new PagedResult<InvoiceDto>(
+            [.. page.Items.Select(InvoiceDto.FromEntity)],
+            page.NextToken);
     }
 }

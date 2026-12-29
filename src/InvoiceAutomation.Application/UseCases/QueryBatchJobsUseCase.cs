@@ -17,10 +17,15 @@ public sealed class QueryBatchJobsUseCase(IBatchJobRepository batchJobRepository
         return job is null ? null : BatchJobDto.FromEntity(job);
     }
 
-    public async Task<IReadOnlyList<BatchJobDto>> ListRecentAsync(int limit = 50, CancellationToken cancellationToken = default)
+    public async Task<PagedResult<BatchJobDto>> ListRecentAsync(
+        int limit = 50,
+        string? nextToken = null,
+        CancellationToken cancellationToken = default)
     {
         int clampedLimit = Math.Clamp(limit, 1, 200);
-        IReadOnlyList<BatchJob> jobs = await batchJobRepository.ListRecentAsync(clampedLimit, cancellationToken);
-        return [.. jobs.Select(BatchJobDto.FromEntity)];
+        PagedResult<BatchJob> page = await batchJobRepository.ListRecentAsync(clampedLimit, nextToken, cancellationToken);
+        return new PagedResult<BatchJobDto>(
+            [.. page.Items.Select(BatchJobDto.FromEntity)],
+            page.NextToken);
     }
 }

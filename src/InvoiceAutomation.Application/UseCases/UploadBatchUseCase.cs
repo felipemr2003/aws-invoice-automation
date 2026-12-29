@@ -71,30 +71,49 @@ public sealed partial class UploadBatchUseCase(
             ? Guid.NewGuid().ToString("N")
             : correlationId.Trim();
 
-        await objectStorage.UploadJsonAsync(settings.BucketName, objectKey, jsonContent, cancellationToken);
+        var metadata = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["job-id"] = jobId,
+            ["correlation-id"] = effectiveCorrelationId
+        };
 
-        BatchJob job = BatchJob.Start(settings.BucketName, objectKey, jobId, now);
+        await objectStorage.UploadJsonAsync(settings.BucketName, objectKey, jsonContent, metadata, cancellationToken);
+
+        BatchJob job = BatchJob.Start(settings.BucketName, objectKey, jobId, now, settings.BatchJobRetentionDays);
         await batchJobRepository.SaveAsync(job, cancellationToken);
 
-        await messageQueue.EnqueueBatchJobAsync(
-            new BatchIngestionMessage(job.JobId, settings.BucketName, objectKey, effectiveCorrelationId),
-            cancellationToken);
+        if (!settings.UseS3EventNotifications)
+        {
+            await messageQueue.EnqueueBatchJobAsync(
+                new BatchIngestionMessage(job.JobId, settings.BucketName, objectKey, effectiveCorrelationId),
+                cancellationToken);
+        }
 
         logger.LogInformation(
-            "Uploaded batch {JobId} to s3://{Bucket}/{Key} and enqueued ingestion job (CorrelationId={CorrelationId}).",
+            "Uploaded batch {JobId} to s3://{Bucket}/{Key} (UseS3EventNotifications={UseS3Events}, CorrelationId={CorrelationId}).",
             job.JobId,
             settings.BucketName,
             objectKey,
+            settings.UseS3EventNotifications,
             effectiveCorrelationId);
 
         return new BatchUploadResult(job.JobId, settings.BucketName, objectKey, job.Status.ToString());
     }
 
-    private static string SanitizeFileName(string? fileName)
+    internal static string SanitizeFileName(string? fileName)
     {
-        string baseName = Path.GetFileName(string.IsNullOrWhiteSpace(fileName) ? "batch.json" : fileName.Trim());
+        string raw = string.IsNullOrWhiteSpace(fileName) ? "batch.json" : fileName.Trim();
+        int lastSlash = raw.LastIndexOfAny(['/', '\\']);
+        string baseName = lastSlash >= 0 ? raw[(lastSlash + 1)..] : raw;
+
         string cleaned = UnsafeFileNameCharsRegex().Replace(baseName, "_");
-        if (string.IsNullOrWhiteSpace(cleaned) || cleaned is "." or "..")
+        while (cleaned.Contains("..", StringComparison.Ordinal))
+        {
+            cleaned = cleaned.Replace("..", "_", StringComparison.Ordinal);
+        }
+
+        cleaned = cleaned.Trim('.');
+        if (string.IsNullOrWhiteSpace(cleaned))
         {
             cleaned = "batch.json";
         }

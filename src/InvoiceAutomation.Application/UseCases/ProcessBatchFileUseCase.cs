@@ -49,7 +49,7 @@ public sealed class ProcessBatchFileUseCase(
             return BatchJobDto.FromEntity(existingJob);
         }
 
-        BatchJob job = existingJob ?? BatchJob.Start(bucketName, objectKey, jobId);
+        BatchJob job = existingJob ?? BatchJob.Start(bucketName, objectKey, jobId, retentionDays: settings.BatchJobRetentionDays);
         if (existingJob is not null)
         {
             job.ResetForAttempt();
@@ -72,13 +72,17 @@ public sealed class ProcessBatchFileUseCase(
             effectiveCorrelationId);
 
         string rawJson;
+        IReadOnlyDictionary<string, string> objectMetadata;
         try
         {
-            rawJson = await objectStorage.DownloadTextAsync(
+            long maxAllowedBytes = Math.Max(settings.MaxBatchFileSizeBytes, settings.MaxWorkerBatchFileSizeBytes);
+            DownloadedBatchObject downloaded = await objectStorage.DownloadWithMetadataAsync(
                 bucketName,
                 objectKey,
-                settings.MaxBatchFileSizeBytes,
+                maxAllowedBytes,
                 cancellationToken);
+            rawJson = downloaded.Content;
+            objectMetadata = downloaded.Metadata;
         }
         catch (Exception ex) when (ex is DomainValidationException or BatchObjectNotFoundException)
         {
@@ -87,6 +91,30 @@ public sealed class ProcessBatchFileUseCase(
             await SendFileFailureToDlqAsync(job, effectiveCorrelationId, ex.Message, cancellationToken);
             logger.LogWarning(ex, "Batch job {JobId} failed permanently while downloading S3 object.", job.JobId);
             return BatchJobDto.FromEntity(job);
+        }
+
+        if (string.IsNullOrWhiteSpace(jobId) && TryReadMetadata(objectMetadata, "job-id", out string? metaJobId))
+        {
+            BatchJob? metaJob = await batchJobRepository.GetByIdAsync(metaJobId!, cancellationToken);
+            if (metaJob is not null && metaJob.IsTerminal)
+            {
+                logger.LogInformation(
+                    "Batch job {JobId} (resolved from S3 metadata) is already terminal ({Status}); skipping.",
+                    metaJob.JobId,
+                    metaJob.Status);
+                return BatchJobDto.FromEntity(metaJob);
+            }
+
+            job = metaJob ?? BatchJob.Start(bucketName, objectKey, metaJobId, retentionDays: settings.BatchJobRetentionDays);
+            if (metaJob is not null)
+            {
+                job.ResetForAttempt();
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(correlationId) && TryReadMetadata(objectMetadata, "correlation-id", out string? metaCorrelationId))
+        {
+            effectiveCorrelationId = metaCorrelationId!;
         }
 
         string fileSha256 = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(rawJson)));
@@ -134,13 +162,26 @@ public sealed class ProcessBatchFileUseCase(
 
             job.SetFileMetadata(fileSha256, totalItems);
 
-            int index = 0;
+            var indexedItems = new List<(int Index, JsonElement Element)>(totalItems);
+            int idx = 0;
             foreach (JsonElement element in document.RootElement.EnumerateArray())
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                await ProcessSingleItemAsync(job, objectKey, index, element, effectiveCorrelationId, cancellationToken);
-                index++;
+                indexedItems.Add((idx++, element));
             }
+
+            var parallelOptions = new ParallelOptions
+            {
+                MaxDegreeOfParallelism = Math.Clamp(settings.MaxItemConcurrency, 1, 32),
+                CancellationToken = cancellationToken
+            };
+
+            await Parallel.ForEachAsync(
+                indexedItems,
+                parallelOptions,
+                async (item, ct) =>
+                {
+                    await ProcessSingleItemAsync(job, objectKey, item.Index, item.Element, effectiveCorrelationId, ct);
+                });
         }
 
         job.Complete();
@@ -327,6 +368,26 @@ public sealed class ProcessBatchFileUseCase(
             }
         }
 
+        return false;
+    }
+
+    private static bool TryReadMetadata(
+        IReadOnlyDictionary<string, string> metadata,
+        string key,
+        out string? value)
+    {
+        foreach ((string k, string v) in metadata)
+        {
+            if ((string.Equals(k, key, StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(k, $"x-amz-meta-{key}", StringComparison.OrdinalIgnoreCase))
+                && !string.IsNullOrWhiteSpace(v))
+            {
+                value = v.Trim();
+                return true;
+            }
+        }
+
+        value = null;
         return false;
     }
 

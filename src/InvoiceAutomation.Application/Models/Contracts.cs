@@ -76,11 +76,24 @@ public sealed record BatchJobDto(
         entity.FailureReason);
 }
 
+public sealed record PagedResult<T>(
+    IReadOnlyList<T> Items,
+    string? NextToken);
+
 public sealed record BatchUploadResult(
     string JobId,
     string BucketName,
     string ObjectKey,
     string Status);
+
+public sealed record PreSignedUploadResult(
+    string JobId,
+    string BucketName,
+    string ObjectKey,
+    string UploadUrl,
+    string HttpMethod,
+    DateTimeOffset ExpiresAtUtc,
+    IReadOnlyDictionary<string, string> RequiredHeaders);
 
 public sealed record BatchIngestionMessage(
     string JobId,
@@ -128,4 +141,5 @@ public sealed record DeadLetterSummaryDto(
 public sealed record InvoiceQueryFilter(
     string? CustomerId = null,
     InvoiceStatus? Status = null,
-    int Limit = 50);
+    int Limit = 50,
+    string? NextToken = null);
