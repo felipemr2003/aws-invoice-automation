@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.RegularExpressions;
+using InvoiceAutomation.Api.Security;
 using InvoiceAutomation.Application.Models;
 using InvoiceAutomation.Application.Options;
 using InvoiceAutomation.Application.Ports;
@@ -8,6 +9,7 @@ using InvoiceAutomation.Domain.Entities;
 using InvoiceAutomation.Domain.Enums;
 using InvoiceAutomation.Domain.Exceptions;
 using InvoiceAutomation.Infrastructure;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Diagnostics;
 
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
@@ -17,6 +19,30 @@ builder.Services.AddAWSLambdaHosting(LambdaEventSource.HttpApi);
 builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails();
 builder.Services.AddAwsInfrastructure(builder.Configuration);
+
+builder.Services
+    .AddOptions<ApiSecurityOptions>()
+    .Bind(builder.Configuration.GetSection(ApiSecurityOptions.SectionName))
+    .PostConfigure(opts =>
+    {
+        opts.ApiKey = string.IsNullOrWhiteSpace(opts.ApiKey) ? null : opts.ApiKey.Trim();
+        opts.AdminApiKey = string.IsNullOrWhiteSpace(opts.AdminApiKey) ? null : opts.AdminApiKey.Trim();
+    })
+    .Validate(
+        opts => builder.Environment.IsDevelopment() || opts.Enabled,
+        "ApiSecurity:Enabled cannot be disabled outside the Development environment.")
+    .Validate(
+        opts => !opts.Enabled || !string.IsNullOrWhiteSpace(opts.ApiKey) || !string.IsNullOrWhiteSpace(opts.AdminApiKey),
+        "At least one API key (ApiSecurity:ApiKey or ApiSecurity:AdminApiKey) must be configured when ApiSecurity:Enabled is true.")
+    .ValidateOnStart();
+
+builder.Services
+    .AddAuthentication(ApiAuthConstants.SchemeName)
+    .AddScheme<AuthenticationSchemeOptions, ApiKeyAuthenticationHandler>(ApiAuthConstants.SchemeName, _ => { });
+
+builder.Services.AddAuthorizationBuilder()
+    .AddPolicy(ApiAuthConstants.OperatorPolicy, policy => policy.RequireRole(ApiAuthConstants.OperatorRole))
+    .AddPolicy(ApiAuthConstants.AdminPolicy, policy => policy.RequireRole(ApiAuthConstants.AdminRole));
 
 WebApplication app = builder.Build();
 
@@ -79,6 +105,9 @@ app.Use(async (context, next) =>
     }
 });
 
+app.UseAuthentication();
+app.UseAuthorization();
+
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
@@ -90,9 +119,11 @@ app.MapGet("/health", () => Results.Ok(new
     service = "aws-invoice-automation",
     timestampUtc = DateTimeOffset.UtcNow
 }))
+.AllowAnonymous()
 .WithName("HealthCheck");
 
-RouteGroupBuilder api = app.MapGroup("/api/v1");
+RouteGroupBuilder api = app.MapGroup("/api/v1")
+    .RequireAuthorization(ApiAuthConstants.OperatorPolicy);
 
 api.MapPost("/invoices", async (
     CreateInvoiceRequest request,
@@ -134,6 +165,7 @@ api.MapGet("/invoices", async (
     string? customerId,
     string? status,
     int? limit,
+    string? nextToken,
     QueryInvoicesUseCase useCase,
     CancellationToken cancellationToken) =>
 {
@@ -148,10 +180,10 @@ api.MapGet("/invoices", async (
         parsedStatus = st;
     }
 
-    IReadOnlyList<InvoiceDto> invoices = await useCase.QueryAsync(
-        new InvoiceQueryFilter(customerId, parsedStatus, limit ?? 50),
+    PagedResult<InvoiceDto> page = await useCase.QueryAsync(
+        new InvoiceQueryFilter(customerId, parsedStatus, limit ?? 50, nextToken),
         cancellationToken);
-    return Results.Ok(invoices);
+    return Results.Ok(page);
 })
 .WithName("ListInvoices");
 
@@ -194,13 +226,26 @@ api.MapPost("/batches/upload", async (
 })
 .WithName("UploadInvoiceBatch");
 
+api.MapPost("/batches/upload-url", async (
+    HttpContext httpContext,
+    string? fileName,
+    RequestBatchUploadUrlUseCase useCase,
+    CancellationToken cancellationToken) =>
+{
+    string? correlationId = httpContext.Items["CorrelationId"] as string;
+    PreSignedUploadResult result = await useCase.ExecuteAsync(fileName, correlationId, cancellationToken);
+    return Results.Ok(result);
+})
+.WithName("RequestBatchPreSignedUploadUrl");
+
 api.MapGet("/jobs", async (
     int? limit,
+    string? nextToken,
     QueryBatchJobsUseCase useCase,
     CancellationToken cancellationToken) =>
 {
-    IReadOnlyList<BatchJobDto> jobs = await useCase.ListRecentAsync(limit ?? 50, cancellationToken);
-    return Results.Ok(jobs);
+    PagedResult<BatchJobDto> page = await useCase.ListRecentAsync(limit ?? 50, nextToken, cancellationToken);
+    return Results.Ok(page);
 })
 .WithName("ListBatchJobs");
 
@@ -219,7 +264,11 @@ api.MapGet("/jobs/{jobId}", async (
 })
 .WithName("GetBatchJobById");
 
-api.MapGet("/dlq", async (
+// Operational DLQ routes isolated behind the AdminOnly authorization policy
+RouteGroupBuilder adminOps = app.MapGroup("/api/v1/dlq")
+    .RequireAuthorization(ApiAuthConstants.AdminPolicy);
+
+adminOps.MapGet(string.Empty, async (
     int? limit,
     DeadLetterQueueUseCase useCase,
     CancellationToken cancellationToken) =>
@@ -229,7 +278,7 @@ api.MapGet("/dlq", async (
 })
 .WithName("InspectDeadLetterQueue");
 
-api.MapPost("/dlq/redrive", async (
+adminOps.MapPost("/redrive", async (
     int? limit,
     DeadLetterQueueUseCase useCase,
     CancellationToken cancellationToken) =>
@@ -238,16 +287,17 @@ api.MapPost("/dlq/redrive", async (
 })
 .WithName("RedriveDeadLetterQueue");
 
-// Control-plane bootstrap is strictly restricted to local Development; production uses IaC/CLI.
+// Control-plane bootstrap is strictly restricted to local Development; production uses Terraform/CLI.
 if (app.Environment.IsDevelopment())
 {
-    api.MapPost("/admin/bootstrap", async (
+    app.MapPost("/api/v1/admin/bootstrap", async (
         IAwsResourceBootstrapper bootstrapper,
         CancellationToken cancellationToken) =>
     {
         await bootstrapper.EnsureResourcesAsync(cancellationToken);
         return Results.Ok(new { status = "bootstrapped" });
     })
+    .RequireAuthorization(ApiAuthConstants.AdminPolicy)
     .WithName("BootstrapAwsResources");
 }
 

@@ -47,6 +47,8 @@ public static class Program
                 batch.SetDescription("Manage invoice JSON batch uploads.");
                 batch.AddCommand<UploadBatchCommand>("upload")
                     .WithDescription("Upload a JSON invoice batch file to S3 and enqueue it in SQS.");
+                batch.AddCommand<PreSignBatchCommand>("presign")
+                    .WithDescription("Generate a pre-signed S3 PUT URL for direct large-batch uploads.");
             });
 
             config.AddBranch("worker", worker =>
@@ -64,14 +66,14 @@ public static class Program
                 inv.AddCommand<GetInvoiceCommand>("get")
                     .WithDescription("Fetch a single invoice by ID (O(1) lookup).");
                 inv.AddCommand<ListInvoicesCommand>("list")
-                    .WithDescription("List invoices using DynamoDB GSIs (by customer or status).");
+                    .WithDescription("List invoices using DynamoDB GSIs with cursor pagination.");
             });
 
             config.AddBranch("jobs", jobs =>
             {
                 jobs.SetDescription("Inspect batch processing jobs.");
                 jobs.AddCommand<ListJobsCommand>("list")
-                    .WithDescription("List recent batch processing jobs.");
+                    .WithDescription("List recent batch processing jobs chronologically with cursor pagination.");
                 jobs.AddCommand<GetJobCommand>("get")
                     .WithDescription("Show full details and item errors for a batch job.");
             });
@@ -304,6 +306,39 @@ public sealed class UploadBatchCommand : AsyncCommand<UploadBatchSettings>
     }
 }
 
+public sealed class PreSignBatchSettings : AwsCommandSettings
+{
+    [CommandArgument(0, "<FILENAME>")]
+    [Description("Target JSON filename for the S3 pre-signed PUT URL.")]
+    public required string FileName { get; init; }
+}
+
+public sealed class PreSignBatchCommand : AsyncCommand<PreSignBatchSettings>
+{
+    public override async Task<int> ExecuteAsync(CommandContext context, PreSignBatchSettings settings)
+    {
+        await using ServiceProvider sp = CliHostFactory.BuildServiceProvider(settings);
+        using IServiceScope scope = sp.CreateScope();
+        RequestBatchUploadUrlUseCase useCase = scope.ServiceProvider.GetRequiredService<RequestBatchUploadUrlUseCase>();
+
+        PreSignedUploadResult result = await useCase.ExecuteAsync(
+            settings.FileName,
+            cancellationToken: CliRuntime.CurrentCancellationToken);
+
+        if (settings.JsonOutput)
+        {
+            CliHostFactory.PrintJson(result);
+        }
+        else
+        {
+            AnsiConsole.MarkupLine($"[green]Pre-signed upload URL ready[/] (JobId=[bold]{result.JobId}[/], expires {result.ExpiresAtUtc:O})");
+            AnsiConsole.WriteLine(result.UploadUrl);
+        }
+
+        return 0;
+    }
+}
+
 public sealed class RunWorkerCommand : AsyncCommand<AwsCommandSettings>
 {
     public override async Task<int> ExecuteAsync(CommandContext context, AwsCommandSettings settings)
@@ -448,6 +483,9 @@ public sealed class ListInvoicesSettings : AwsCommandSettings
     [CommandOption("--limit <LIMIT>")]
     [DefaultValue(50)]
     public int Limit { get; init; } = 50;
+
+    [CommandOption("--next-token <TOKEN>")]
+    public string? NextToken { get; init; }
 }
 
 public sealed class ListInvoicesCommand : AsyncCommand<ListInvoicesSettings>
@@ -469,18 +507,18 @@ public sealed class ListInvoicesCommand : AsyncCommand<ListInvoicesSettings>
         using IServiceScope scope = sp.CreateScope();
         QueryInvoicesUseCase useCase = scope.ServiceProvider.GetRequiredService<QueryInvoicesUseCase>();
 
-        IReadOnlyList<InvoiceDto> invoices = await useCase.QueryAsync(
-            new InvoiceQueryFilter(settings.CustomerId, parsedStatus, settings.Limit),
+        PagedResult<InvoiceDto> page = await useCase.QueryAsync(
+            new InvoiceQueryFilter(settings.CustomerId, parsedStatus, settings.Limit, settings.NextToken),
             CliRuntime.CurrentCancellationToken);
 
         if (settings.JsonOutput)
         {
-            CliHostFactory.PrintJson(invoices);
+            CliHostFactory.PrintJson(page);
         }
         else
         {
             var table = new Table().AddColumns("Invoice ID", "Customer ID", "Customer Name", "Amount", "Issued At", "Status");
-            foreach (InvoiceDto inv in invoices)
+            foreach (InvoiceDto inv in page.Items)
             {
                 table.AddRow(
                     Markup.Escape(inv.InvoiceId),
@@ -492,7 +530,11 @@ public sealed class ListInvoicesCommand : AsyncCommand<ListInvoicesSettings>
             }
 
             AnsiConsole.Write(table);
-            AnsiConsole.MarkupLine($"[grey]Total returned: {invoices.Count}[/]");
+            AnsiConsole.MarkupLine($"[grey]Total returned: {page.Items.Count}[/]");
+            if (!string.IsNullOrWhiteSpace(page.NextToken))
+            {
+                AnsiConsole.MarkupLine($"[grey]NextToken: {Markup.Escape(page.NextToken)}[/]");
+            }
         }
 
         return 0;
@@ -504,6 +546,9 @@ public sealed class ListJobsSettings : AwsCommandSettings
     [CommandOption("--limit <LIMIT>")]
     [DefaultValue(20)]
     public int Limit { get; init; } = 20;
+
+    [CommandOption("--next-token <TOKEN>")]
+    public string? NextToken { get; init; }
 }
 
 public sealed class ListJobsCommand : AsyncCommand<ListJobsSettings>
@@ -514,16 +559,19 @@ public sealed class ListJobsCommand : AsyncCommand<ListJobsSettings>
         using IServiceScope scope = sp.CreateScope();
         QueryBatchJobsUseCase useCase = scope.ServiceProvider.GetRequiredService<QueryBatchJobsUseCase>();
 
-        IReadOnlyList<BatchJobDto> jobs = await useCase.ListRecentAsync(settings.Limit, CliRuntime.CurrentCancellationToken);
+        PagedResult<BatchJobDto> page = await useCase.ListRecentAsync(
+            settings.Limit,
+            settings.NextToken,
+            CliRuntime.CurrentCancellationToken);
 
         if (settings.JsonOutput)
         {
-            CliHostFactory.PrintJson(jobs);
+            CliHostFactory.PrintJson(page);
         }
         else
         {
             var table = new Table().AddColumns("Job ID", "Status", "Total", "OK", "Dup", "Failed", "S3 Key");
-            foreach (BatchJobDto job in jobs)
+            foreach (BatchJobDto job in page.Items)
             {
                 table.AddRow(
                     Markup.Escape(job.JobId),
@@ -536,6 +584,10 @@ public sealed class ListJobsCommand : AsyncCommand<ListJobsSettings>
             }
 
             AnsiConsole.Write(table);
+            if (!string.IsNullOrWhiteSpace(page.NextToken))
+            {
+                AnsiConsole.MarkupLine($"[grey]NextToken: {Markup.Escape(page.NextToken)}[/]");
+            }
         }
 
         return 0;
