@@ -16,6 +16,8 @@ public sealed class DynamoDbInvoiceRepository(
 {
     public const string CustomerIssuedIndex = "customer-issued-index";
     public const string StatusIssuedIndex = "status-issued-index";
+    public const string RecentCreatedIndex = "recent-created-index";
+    public const string InvoiceEntityType = "INVOICE";
 
     private readonly AwsPipelineOptions _options = options.Value;
 
@@ -118,17 +120,21 @@ public sealed class DynamoDbInvoiceRepository(
         return response.IsItemSet && response.Item.Count > 0 ? FromItem(response.Item) : null;
     }
 
-    public async Task<IReadOnlyList<Invoice>> QueryByCustomerAsync(
+    public async Task<PagedResult<Invoice>> QueryByCustomerAsync(
         string customerId,
         InvoiceStatus? status = null,
         int limit = 50,
+        string? nextToken = null,
         CancellationToken cancellationToken = default)
     {
+        string scope = $"invoices:customer:{customerId}:{status?.ToString() ?? "*"}";
         var results = new List<Invoice>(Math.Min(limit, 50));
-        Dictionary<string, AttributeValue>? exclusiveStartKey = null;
+        Dictionary<string, AttributeValue>? exclusiveStartKey = DynamoDbCursorCodec.Decode(nextToken, scope, _options.CursorSigningKey);
         int pagesRead = 0;
+        int maxPages = status.HasValue ? 3 : 1;
+        Dictionary<string, AttributeValue>? lastEvaluatedKey = null;
 
-        while (results.Count < limit && pagesRead < 10)
+        while (results.Count < limit && pagesRead < maxPages)
         {
             pagesRead++;
             var request = new QueryRequest
@@ -141,7 +147,7 @@ public sealed class DynamoDbInvoiceRepository(
                     [":customerId"] = new() { S = customerId }
                 },
                 ScanIndexForward = false,
-                Limit = status.HasValue ? Math.Min(200, limit * 2) : limit - results.Count,
+                Limit = status.HasValue ? Math.Min(200, Math.Max(limit, 50)) : limit,
                 ExclusiveStartKey = exclusiveStartKey
             };
 
@@ -165,22 +171,25 @@ public sealed class DynamoDbInvoiceRepository(
                 }
             }
 
-            if (response.LastEvaluatedKey is null || response.LastEvaluatedKey.Count == 0)
+            lastEvaluatedKey = response.LastEvaluatedKey is { Count: > 0 } ? response.LastEvaluatedKey : null;
+            if (lastEvaluatedKey is null)
             {
                 break;
             }
 
-            exclusiveStartKey = response.LastEvaluatedKey;
+            exclusiveStartKey = lastEvaluatedKey;
         }
 
-        return results;
+        return new PagedResult<Invoice>(results, DynamoDbCursorCodec.Encode(lastEvaluatedKey, scope, _options.CursorSigningKey));
     }
 
-    public async Task<IReadOnlyList<Invoice>> QueryByStatusAsync(
+    public async Task<PagedResult<Invoice>> QueryByStatusAsync(
         InvoiceStatus status,
         int limit = 50,
+        string? nextToken = null,
         CancellationToken cancellationToken = default)
     {
+        string scope = $"invoices:status:{status}";
         QueryResponse response = await dynamoDb.QueryAsync(
             new QueryRequest
             {
@@ -196,30 +205,41 @@ public sealed class DynamoDbInvoiceRepository(
                     [":status"] = new() { S = status.ToString() }
                 },
                 ScanIndexForward = false,
-                Limit = limit
+                Limit = limit,
+                ExclusiveStartKey = DynamoDbCursorCodec.Decode(nextToken, scope, _options.CursorSigningKey)
             },
             cancellationToken);
 
-        return [.. response.Items.Select(FromItem)];
+        return new PagedResult<Invoice>(
+            [.. response.Items.Select(FromItem)],
+            DynamoDbCursorCodec.Encode(response.LastEvaluatedKey, scope, _options.CursorSigningKey));
     }
 
-    public async Task<IReadOnlyList<Invoice>> ListRecentAsync(int limit = 50, CancellationToken cancellationToken = default)
+    public async Task<PagedResult<Invoice>> ListRecentAsync(
+        int limit = 50,
+        string? nextToken = null,
+        CancellationToken cancellationToken = default)
     {
-        ScanResponse response = await dynamoDb.ScanAsync(
-            new ScanRequest
+        const string scope = "invoices:recent";
+        QueryResponse response = await dynamoDb.QueryAsync(
+            new QueryRequest
             {
                 TableName = _options.InvoicesTableName,
-                Limit = Math.Max(limit, 100)
+                IndexName = RecentCreatedIndex,
+                KeyConditionExpression = "entity_type = :entityType",
+                ExpressionAttributeValues = new Dictionary<string, AttributeValue>(StringComparer.Ordinal)
+                {
+                    [":entityType"] = new() { S = InvoiceEntityType }
+                },
+                ScanIndexForward = false,
+                Limit = limit,
+                ExclusiveStartKey = DynamoDbCursorCodec.Decode(nextToken, scope, _options.CursorSigningKey)
             },
             cancellationToken);
 
-        return
-        [
-            .. response.Items
-                .Select(FromItem)
-                .OrderByDescending(i => i.CreatedAtUtc)
-                .Take(limit)
-        ];
+        return new PagedResult<Invoice>(
+            [.. response.Items.Select(FromItem)],
+            DynamoDbCursorCodec.Encode(response.LastEvaluatedKey, scope, _options.CursorSigningKey));
     }
 
     private static Dictionary<string, AttributeValue> ToItem(Invoice invoice)
@@ -227,6 +247,7 @@ public sealed class DynamoDbInvoiceRepository(
         var item = new Dictionary<string, AttributeValue>(StringComparer.Ordinal)
         {
             ["invoice_id"] = new() { S = invoice.InvoiceId },
+            ["entity_type"] = new() { S = InvoiceEntityType },
             ["customer_id"] = new() { S = invoice.CustomerId },
             ["customer_name"] = new() { S = invoice.CustomerName },
             ["amount"] = new() { N = invoice.Amount.ToString("F2", CultureInfo.InvariantCulture) },

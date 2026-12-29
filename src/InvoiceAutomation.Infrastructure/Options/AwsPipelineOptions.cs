@@ -38,11 +38,27 @@ public sealed class AwsPipelineOptions
     [Range(1024, 5 * 1024 * 1024)]
     public long MaxBatchFileSizeBytes { get; set; } = 5 * 1024 * 1024;
 
+    [Range(1024, 50 * 1024 * 1024)]
+    public long MaxWorkerBatchFileSizeBytes { get; set; } = 25 * 1024 * 1024;
+
+    public string? CursorSigningKey { get; set; }
+
     [Range(1, 50_000)]
     public int MaxBatchItems { get; set; } = 5_000;
 
+    [Range(1, 32)]
+    public int MaxItemConcurrency { get; set; } = 8;
+
     [Range(1, 168)]
     public int IdempotencyTtlHours { get; set; } = 24;
+
+    [Range(1, 365)]
+    public int BatchJobRetentionDays { get; set; } = 30;
+
+    [Range(1, 60)]
+    public int PreSignedUrlExpirationMinutes { get; set; } = 15;
+
+    public bool UseS3EventNotifications { get; set; }
 
     public bool IsLocalEmulatorEndpoint
     {
